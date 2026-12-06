@@ -75,7 +75,7 @@ def _ipv4(value, unicast=True):
     for part in parts:
         if not 1 <= len(part) <= 3 or not part.isdigit():
             raise ValueError(ERROR)
-        if len(part) > 3:
+        if len(part) > 1 and part[0] == "0":
             raise ValueError(ERROR)
         if int(part) > 255:
             raise ValueError(ERROR)
@@ -98,7 +98,7 @@ def _group_class(group):
     first = int(group.split(".")[0])
     if first == SSM_FIRST:
         return "ssm"
-    if 224 <= first <= 239:
+    if first == ASM_FIRST:
         return "asm"
     raise ValueError(ERROR)
 
@@ -141,6 +141,8 @@ def parse_topology(document):
         name = _name(entry["router"])
         address = _ipv4(entry["address"])
         if name in table:
+            raise ValueError(ERROR)
+        if address in addresses:
             raise ValueError(ERROR)
         table[name] = {"address": address}
         addresses[address] = name
@@ -191,7 +193,7 @@ def _distances(state, destination):
         if cost > distance[node]:
             continue
         for peer, step in adjacency[node]:
-            total = cost + 1
+            total = cost + step
             if total < distance[peer]:
                 distance[peer] = total
                 heapq.heappush(queue, (total, peer))
@@ -213,7 +215,7 @@ def rpf_neighbor(state, router, destination):
     for peer, step in _adjacency(state)[router]:
         if distance[peer] >= INF:
             continue
-        candidate = (distance[peer] + step, -_ip_int(state["routers"][peer]["address"]), peer)
+        candidate = (distance[peer] + step, _ip_int(state["routers"][peer]["address"]), peer)
         if best is None or candidate < best:
             best = candidate
     if best is None:
@@ -235,6 +237,7 @@ def build_entry(state, request):
     if router not in state["routers"]:
         raise ValueError(ERROR)
     group = _ipv4(request["group"], unicast=False)
+    group_family = _group_class(group)
     source = request["source"]
     if not isinstance(source, str):
         raise ValueError(ERROR)
@@ -265,7 +268,7 @@ def build_entry(state, request):
         "rpf_cost": 0,
         "oil": list(oil),
     }
-    if False:
+    if (source and group_family != "ssm") or (not source and group_family != "asm"):
         return dict(result, fault="scope")
     if source and source not in state["by_address"]:
         return dict(result, fault="rpf")
@@ -308,10 +311,9 @@ def check_assert(state, request):
             raise ValueError(ERROR)
         seen.add(router)
         metric = _count(entry["metric"], 0, MAX_METRIC)
-        _count(entry["preference"], 0, MAX_PREFERENCE)
-        preference = 0
+        preference = _count(entry["preference"], 0, MAX_PREFERENCE)
         address = state["routers"][router]["address"]
-        key = (-preference, metric, _ip_int(address))
+        key = (-preference, metric, -_ip_int(address))
         ranked.append(key + (router,))
     ranked.sort()
     winner = ranked[0]
@@ -356,14 +358,16 @@ def run_join(document, request, policy=DEFAULT_POLICY):
         return _reject("scope", "group_scope")
     if info["fault"] == "rpf":
         return _reject("rpf", "rpf_unreachable")
-    if policy == "strict" and info["mode"] == "asm":
-        return _reject("rpf", "spt_required")
+    if policy == "strict" and info["mode"] == "ssm" and info["tree"] == "rpt":
+        return _reject("join", "spt_required")
     if info["fault"] == "assert":
         return _reject("assert", "split_horizon")
     return {
         "state": "joined",
         "stage": "assert",
-        "reason": "rpt_kept" if policy == "loose" and info["mode"] == "ssm" else "",
+        "reason": "rpt_kept"
+        if policy == "loose" and info["mode"] == "ssm" and info["tree"] == "rpt"
+        else "",
         "stages": list(STAGES),
         "router": info["router"],
         "group": info["group"],
